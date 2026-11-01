@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Seletor de wallpaper para o niri: pop-up no topo da tela com previews.
+
+Atalhos: ←/→ ou h/l navegam, Enter/clique aplica, Esc fecha.
+Rodar de novo enquanto está aberto fecha o pop-up.
+"""
+import math
+import os
+import random
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+WALL_DIR = Path(os.environ.get("WALLPICKER_DIR", Path.home() / "Pictures/wallpapers"))
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "wallpicker"
+THUMBS = CACHE / "thumbs"
+CURRENT = CACHE / "current"
+PIDFILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "wallpicker.pid"
+EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+THUMB_W, THUMB_H = 320, 180
+RADIUS = 14
+VISIBLE = 5  # quantos cards cabem na largura do pop-up
+
+CSS = b"""
+#panel {
+    background-color: rgba(18, 18, 24, 0.96);
+    border-radius: 22px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 18px;
+}
+#title { color: #e6e1f0; font-weight: bold; font-size: 15px; }
+#hint  { color: rgba(230, 225, 240, 0.55); font-size: 12px; }
+#name  { color: #d0bcff; font-size: 13px; }
+scrolledwindow, viewport { background: transparent; }
+scrollbar { opacity: 0; }
+"""
+
+
+# ---------- toggle: se já está aberto, fecha ----------
+def toggle_existing():
+    try:
+        pid = int(PIDFILE.read_text().strip())
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        return False
+
+
+# ---------- miniaturas ----------
+def thumb_path(img: Path) -> Path:
+    st = img.stat()
+    return THUMBS / f"{img.name}.{int(st.st_mtime)}.{st.st_size}.png"
+
+
+def make_thumb(img: Path) -> Path:
+    out = thumb_path(img)
+    if out.exists():
+        return out
+    _, w, h = GdkPixbuf.Pixbuf.get_file_info(str(img))
+    scale = max(THUMB_W / w, THUMB_H / h)
+    sw, sh = max(THUMB_W, math.ceil(w * scale)), max(THUMB_H, math.ceil(h * scale))
+    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(img), sw, sh, False)
+    x, y = (sw - THUMB_W) // 2, (sh - THUMB_H) // 2
+    pb.new_subpixbuf(x, y, THUMB_W, THUMB_H).savev(str(out), "png", [], [])
+    return out
+
+
+# ---------- aplicar wallpaper ----------
+def daemon_running() -> bool:
+    return subprocess.run(["awww", "query"], capture_output=True).returncode == 0
+
+
+def apply_wallpaper(img: Path):
+    if not daemon_running():
+        subprocess.Popen(["awww-daemon"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            time.sleep(0.1)
+            if daemon_running():
+                break
+    pos = f"{random.uniform(0.1, 0.9):.2f},{random.uniform(0.1, 0.9):.2f}"
+    subprocess.Popen([
+        "awww", "img", str(img),
+        "--transition-type", "random",
+        "--transition-fps", "60",
+        "--transition-duration", f"{random.uniform(1.0, 1.6):.1f}",
+        "--transition-pos", pos,
+        "--transition-angle", str(random.randint(0, 359)),
+        "--transition-bezier", random.choice([".54,0,.34,.99", ".25,.1,.25,1", ".7,0,.3,1"]),
+    ], start_new_session=True)
+    CURRENT.write_text(str(img))
+
+
+# ---------- UI ----------
+class Card(Gtk.EventBox):
+    def __init__(self, picker, idx, img):
+        super().__init__()
+        self.picker, self.idx, self.img = picker, idx, img
+        self.pixbuf = None
+        self.selected = False
+        self.hover = False
+        self.area = Gtk.DrawingArea()
+        self.area.set_size_request(THUMB_W, THUMB_H)
+        self.area.connect("draw", self.on_draw)
+        self.add(self.area)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
+                        | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("button-press-event", lambda *_: picker.choose(idx))
+        self.connect("enter-notify-event", self.on_enter)
+        self.connect("leave-notify-event", self.on_leave)
+
+    def on_enter(self, *_):
+        self.hover = True
+        self.area.queue_draw()
+
+    def on_leave(self, *_):
+        self.hover = False
+        self.area.queue_draw()
+
+    def set_pixbuf(self, pb):
+        self.pixbuf = pb
+        self.area.queue_draw()
+
+    def set_selected(self, sel):
+        self.selected = sel
+        self.area.queue_draw()
+
+    def on_draw(self, _w, cr):
+        w, h = THUMB_W, THUMB_H
+        inset = 3
+
+        def rounded(x, y, rw, rh, r):
+            cr.new_sub_path()
+            cr.arc(x + rw - r, y + r, r, -math.pi / 2, 0)
+            cr.arc(x + rw - r, y + rh - r, r, 0, math.pi / 2)
+            cr.arc(x + r, y + rh - r, r, math.pi / 2, math.pi)
+            cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+
+        cr.save()
+        rounded(inset, inset, w - 2 * inset, h - 2 * inset, RADIUS)
+        cr.clip()
+        if self.pixbuf:
+            Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.06)
+        cr.paint()
+        if not self.selected:
+            cr.set_source_rgba(0, 0, 0, 0.15 if self.hover else 0.40)
+            cr.paint()
+        cr.restore()
+
+        if self.selected:
+            rounded(1.5, 1.5, w - 3, h - 3, RADIUS + 1.5)
+            cr.set_source_rgba(0.82, 0.74, 1.0, 1.0)  # lilás estilo material
+            cr.set_line_width(3)
+            cr.stroke()
+        if self.picker.is_current(self.img):
+            cr.arc(w - 20, 20, 7, 0, 2 * math.pi)
+            cr.set_source_rgba(0.82, 0.74, 1.0, 1.0)
+            cr.fill()
+
+
+class Picker(Gtk.Window):
+    def __init__(self, images):
+        super().__init__()
+        self.images = images
+        self.current = Path(CURRENT.read_text().strip()) if CURRENT.exists() else None
+        self.sel = next((i for i, p in enumerate(images) if p == self.current), 0)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "wallpicker")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 12)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.connect("draw", self.clear_bg)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, name="panel")
+        header = Gtk.Box(spacing=8)
+        header.pack_start(Gtk.Label(label="Wallpapers", name="title", xalign=0), True, True, 0)
+        header.pack_end(Gtk.Label(label="←/→ navegar · Enter aplicar · Esc fechar", name="hint"),
+                        False, False, 0)
+        panel.pack_start(header, False, False, 0)
+
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        spacing = 12
+        self.scroll.set_size_request(VISIBLE * THUMB_W + (VISIBLE - 1) * spacing, THUMB_H)
+        row = Gtk.Box(spacing=spacing)
+        self.cards = [Card(self, i, p) for i, p in enumerate(images)]
+        for c in self.cards:
+            row.pack_start(c, False, False, 0)
+        self.scroll.add(row)
+        self.scroll.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.scroll.connect("scroll-event", self.on_scroll)
+        panel.pack_start(self.scroll, False, False, 0)
+
+        self.name = Gtk.Label(name="name", ellipsize=3)  # Pango.EllipsizeMode.END
+        panel.pack_start(self.name, False, False, 0)
+
+        self.add(panel)
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", Gtk.main_quit)
+
+        self.select(self.sel)
+        self.show_all()
+        GLib.idle_add(self.scroll_to_sel)
+        threading.Thread(target=self.load_thumbs, daemon=True).start()
+
+    def clear_bg(self, _w, cr):
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.set_operator(1)  # cairo.OPERATOR_SOURCE
+        cr.paint()
+        cr.set_operator(2)  # cairo.OPERATOR_OVER
+        return False
+
+    def is_current(self, img):
+        return self.current is not None and img == self.current
+
+    def load_thumbs(self):
+        # carrega primeiro os cards próximos do selecionado
+        order = sorted(range(len(self.images)), key=lambda i: abs(i - self.sel))
+        for i in order:
+            try:
+                t = make_thumb(self.images[i])
+                GLib.idle_add(self.set_thumb, i, str(t))
+            except Exception as e:  # imagem corrompida etc.
+                print(f"wallpicker: {self.images[i].name}: {e}", file=sys.stderr)
+
+    def set_thumb(self, i, path):
+        self.cards[i].set_pixbuf(GdkPixbuf.Pixbuf.new_from_file(path))
+        return False
+
+    def select(self, i):
+        self.cards[self.sel].set_selected(False)
+        self.sel = max(0, min(i, len(self.cards) - 1))
+        self.cards[self.sel].set_selected(True)
+        self.name.set_text(self.images[self.sel].name)
+        self.scroll_to_sel()
+
+    def scroll_to_sel(self):
+        adj = self.scroll.get_hadjustment()
+        alloc = self.cards[self.sel].get_allocation()
+        if alloc.width <= 1:
+            return True  # ainda sem layout, tenta de novo
+        target = alloc.x + alloc.width / 2 - adj.get_page_size() / 2
+        adj.set_value(max(adj.get_lower(), min(target, adj.get_upper() - adj.get_page_size())))
+        return False
+
+    def on_scroll(self, _w, ev):
+        adj = self.scroll.get_hadjustment()
+        ok, dx, dy = ev.get_scroll_deltas()
+        if ok:
+            delta = (dx + dy) * 60
+        else:
+            delta = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.LEFT: -1,
+                     Gdk.ScrollDirection.DOWN: 1, Gdk.ScrollDirection.RIGHT: 1}.get(ev.direction, 0) * 120
+        adj.set_value(adj.get_value() + delta)
+        return True
+
+    def on_key(self, _w, ev):
+        k = Gdk.keyval_name(ev.keyval)
+        if k in ("Escape", "q"):
+            self.destroy()
+        elif k in ("Left", "h", "Up", "k"):
+            self.select(self.sel - 1)
+        elif k in ("Right", "l", "Down", "j", "Tab"):
+            self.select(self.sel + 1)
+        elif k == "Home":
+            self.select(0)
+        elif k == "End":
+            self.select(len(self.cards) - 1)
+        elif k in ("Return", "KP_Enter", "space"):
+            self.choose(self.sel)
+        elif k == "r":  # wallpaper aleatório
+            self.choose(random.randrange(len(self.cards)))
+        return True
+
+    def choose(self, i):
+        self.hide()
+        apply_wallpaper(self.images[i])
+        self.destroy()
+
+
+def main():
+    if toggle_existing():
+        return
+    images = sorted((p for p in WALL_DIR.iterdir() if p.suffix.lower() in EXTS),
+                    key=lambda p: p.name.lower()) if WALL_DIR.is_dir() else []
+    if not images:
+        subprocess.run(["notify-send", "wallpicker", f"Nenhuma imagem em {WALL_DIR}"])
+        return
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    PIDFILE.write_text(str(os.getpid()))
+    try:
+        try:
+            gi.require_version("GLibUnix", "2.0")
+            from gi.repository import GLibUnix
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+        except (ValueError, ImportError):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+        Picker(images)
+        Gtk.main()
+    finally:
+        PIDFILE.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
