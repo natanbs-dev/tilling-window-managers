@@ -40,7 +40,7 @@ input {
         // drag false
         // drag-lock
         // natural-scroll
-        accel-speed 0.9
+        accel-speed 0.5
         // accel-profile "flat"
         // scroll-method "two-finger"
         // disabled-on-external-mouse
@@ -135,9 +135,14 @@ environment {
 spawn-at-startup "wl-paste" "--type" "text" "--watch" "cliphist" "store"
 spawn-at-startup "wl-paste" "--type" "image" "--watch" "cliphist" "store"
 
+
 //swaybg
 
-spawn-at-startup "swaybg" "-m" "fill" "-i" "/home/bonham-r/Pictures/wallpapers/sun-earth-stars-space-digital-art-4k-wallpaper-uhdpaper.com-397@3@b.jpg"
+//spawn-at-startup "swaybg" "-m" "fill" "-i" "/home/barbosa-b/Pictures/wallpapers/nasa-back.png"
+
+// wallpaper: awww + wallpicker (Mod+Shift+W)
+spawn-at-startup "awww-daemon"
+spawn-at-startup "/home/barbosa-b/.local/bin/wallpicker-restore"
 
 
 //spawn-at-startup "sh" "-c" "~/code-projects/clean-clipboard.sh"
@@ -203,7 +208,7 @@ layout {
         // - CSS-like notation: "rgb(255, 127, 0)", rgba(), hsl() and a few others.
 
         // Color of the ring on the active monitor.
-        active-color "#7fc8ff"
+        active-color "#4800a1"
 
         // Color of the ring on inactive monitors.
         //
@@ -405,8 +410,9 @@ binds {
     Mod+T hotkey-overlay-title="Open a Terminal: kitty" { spawn "kitty"; }
     Mod+R hotkey-overlay-title="Run an Application: fuzzel" { spawn "fuzzel"; }
     Super+Alt+L hotkey-overlay-title="Lock the Screen: swaylock" { spawn "swaylock"; }
-    Mod+B {spawn "brave-origin"; }
     Mod+E {spawn "thunar"; }
+    Mod+Shift+W hotkey-overlay-title="Wallpaper Picker" { spawn "/home/barbosa-b/.local/bin/wallpicker"; }
+    Mod+B {spawn "chromium";}
 
     // BLOQUEAR A TELA 
     Mod+L {spawn "swaylock"; }
@@ -682,3 +688,9 @@ binds {
     Mod+Shift+P { power-off-monitors; }
 }
 
+
+// sombra no pop-up do wallpicker
+layer-rule {
+    match namespace="^wallpicker$"
+    shadow { on; }
+}
